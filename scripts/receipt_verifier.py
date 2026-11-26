@@ -86,6 +86,8 @@ for event in events:
             or [a['attempt'] for a in ordered] not in ([1],[1,2])
             or any(p['ended_mono_ns'] > a['started_mono_ns'] for p,a in zip(ordered,ordered[1:]))):
             raise ValueError('attempt chronology invalid')
+        if len(ordered)==2 and ordered[0]['http_status']!=429 and ordered[0]['error_code'] not in ('TRANSPORT_TIMEOUT','TRANSPORT_ERROR'):
+            raise ValueError('invalid retry trigger')
         key=(final['run_id'],final['opportunity_id'],provider,final['attempt'])
         if key in seen_attempts: raise ValueError('final attempt reused')
         seen_attempts.add(key)
@@ -142,17 +144,35 @@ for o in obs:
     try:
         for k in ('run_id','provider','pair','quote_currency','parser_revision','source_timestamp_us','receipt_wall_us','receipt_mono_ns','raw_payload_hash','raw_payload_size','http_status','transport_type'):
             if e[k]!=o[k]: raise ValueError('raw inventory invalid')
+        attempts=[a for a in fetches[o['observation_id']]['event']['request_attempts'] if a['provider']==o['provider']]
+        final=max(attempts,key=lambda a:a['attempt'])
+        transport_errors=('TRANSPORT_TIMEOUT','TRANSPORT_ERROR')
+        if o['error_code'] in transport_errors or final['error_code'] in transport_errors:
+            allowed=(o['error_code']==final['error_code'] or
+                     (o['result']=='error' and final['error_code'] in transport_errors and
+                      o['error_code'] in ('CLOCK_CONTEXT_UNAVAILABLE','DEADLINE_EXPIRED')))
+            if (o['provider'] not in clock_providers or (o['parser_revision'],e['endpoint']) != clock_providers[o['provider']]
+                or not allowed or final['http_status'] != o['http_status']
+                or type(o['receipt_wall_us']) is not int):
+                raise ValueError('unproven timeout clock path')
         if e['raw_complete'] is False:
-            if not (o['result']=='error' and e['raw_payload_size']==0 and e['raw_payload_hash']==sha(b'') and e['raw_z_base64'] is None and e['codec_version'] is None):
-                raise ValueError('raw inventory invalid')
-            if o['error_code']=='TRANSPORT_TIMEOUT':
-                attempts=[a for a in fetches[o['observation_id']]['event']['request_attempts'] if a['provider']==o['provider']]
-                final=max(attempts,key=lambda a:a['attempt'])
-                if (o['provider'] not in clock_providers or (o['parser_revision'],e['endpoint']) != clock_providers[o['provider']]
-                    or final['error_code']!='TRANSPORT_TIMEOUT' or final['http_status'] is not None or o['http_status'] is not None
-                    or type(o['receipt_wall_us']) is not int):
-                    raise ValueError('unproven timeout clock path')
-                # Caught timeout returns from fetch_ticker: wall sampled after attempt end, before receipt mono.
+            if o['result']!='error': raise ValueError('raw inventory invalid')
+            if e['raw_z_base64'] is None:
+                if not (e['raw_payload_size']==0 and e['raw_payload_hash']==sha(b'') and e['codec_version'] is None):
+                    raise ValueError('raw inventory invalid')
+            else:
+                raw=decode(base64.b64decode(e['raw_z_base64'],validate=True),e['raw_payload_size'],e['codec_version'])
+                if sha(raw)!=o['raw_payload_hash']: raise ValueError('raw inventory invalid')
+            partial_http=(final['error_code'] in ('DEADLINE_EXPIRED','PAYLOAD_TOO_LARGE')
+                          and (o['error_code'] in (final['error_code'],'CLOCK_CONTEXT_UNAVAILABLE')
+                               or (final['attempt']==1 and final['http_status']==429 and o['error_code']=='DEADLINE_EXPIRED'))
+                          and e['raw_z_base64'] is not None and o['http_status'] is not None)
+            if partial_http and (o['provider'] not in clock_providers or
+                    (o['parser_revision'],e['endpoint']) != clock_providers[o['provider']] or
+                    final['http_status'] != o['http_status'] or type(o['receipt_wall_us']) is not int):
+                raise ValueError('unproven partial response clock path')
+            if final['error_code'] in transport_errors or partial_http:
+                # These provider paths sample wall after the linked final attempt.
                 clock_receipts.append((o['receipt_mono_ns'],o['receipt_wall_us'],final['ended_mono_ns']))
             continue
         if e['raw_complete'] is not True: raise ValueError('raw inventory invalid')
@@ -185,10 +205,11 @@ for p,a in zip(anchor_sequence,anchor_sequence[1:]):
     assert abs(shift)<=p['uncertainty_us']+a['uncertainty_us']+1000000
     # Nominal projected clock intervals also overlap across calibration.
     assert abs(shift)<=p['uncertainty_us']+a['uncertainty_us']
-# Wall duration and monotonic duration contradict neither receipt nor request order.
-# Diagnostic tolerance 1ms (not a replacement research timing threshold).
+# Wall reads occur after the corresponding monotonic reads; scheduling delays
+# make duration residuals diagnostic only, but the wall reads have known order.
 wall_duration_residuals=[(r['ended_wall_us']-r['started_wall_us'])-(r['end_mono_ns']-r['start_mono_ns'])//1000 for r in reqs.values()]
-assert max(abs(v) for v in wall_duration_residuals)<1000
+if any(r['ended_wall_us'] < r['started_wall_us'] for r in reqs.values()):
+    raise ValueError('request wall monotonic contradiction')
 # Authoritative retained Gamma metadata, including outcome-token order and window.
 revisions={r['revision_id']:r for r in rows('market_revisions')}
 for slot in slots.values():
@@ -235,9 +256,9 @@ for o in obs:
     if o['provider']!='coinbase':continue
     er=raws[o['observation_id']];e=er['event']; f=fetches[o['observation_id']];fe=f['event']
     for k in ['run_id','provider','pair','parser_revision','source_timestamp_us','receipt_mono_ns','raw_payload_hash','raw_payload_size','http_status']: assert e[k]==o[k]
-    assert e['endpoint']=='https://api.exchange.coinbase.com/products/BTC-USD/ticker' and e['raw_complete'] is True
-    b=decode(base64.b64decode(e['raw_z_base64'],validate=True),e['raw_payload_size'],e['codec_version']);assert sha(b)==o['raw_payload_hash']
-    payload=json.loads(b)
+    assert e['endpoint']=='https://api.exchange.coinbase.com/products/BTC-USD/ticker'
+    b=decode(base64.b64decode(e['raw_z_base64'],validate=True),e['raw_payload_size'],e['codec_version']) if e['raw_z_base64'] is not None else b''
+    assert sha(b)==o['raw_payload_hash']
     attempts=[r for r in fe['request_attempts'] if r['provider']=='coinbase'];assert attempts
     if len({x['attempt'] for x in attempts}) != len(attempts): raise ValueError('duplicate final attempt key')
     ar=max(attempts,key=lambda x:x['attempt'])
@@ -251,8 +272,18 @@ for o in obs:
     assert ar['started_mono_ns']<=ar['ended_mono_ns']<=o['receipt_mono_ns']
     assert slots[ar['slot_id']]['market_id']==fe['market_id'] and slots[ar['slot_id']]['anchor_id']==fe['anchor_id']
     assert (fe['opportunity_id'],'coinbase',o['observation_id'],o['receipt_mono_ns'],o['result']) in [tuple(x) for x in fe['evidence']['request_outcomes']]
+    if o['result']=='success' and (o['error_code'] is not None or o['http_status'] != 200 or ar['http_status'] != 200 or ar['error_code'] is not None):
+        raise ValueError('successful coinbase attempt mismatch')
     link=dict(observation_id=o['observation_id'],raw_event_id=er['event_id'],raw_sha256=sha(b),fetch_event_id=f['event_id'],opportunity_id=fe['opportunity_id'],slot_id=fe['slot_id'])
-    if o['result']!='success':errors.append(dict(link,error=o['error_code'],http_status=o['http_status'],payload=payload));continue
+    if o['result']!='success':
+        try: payload=json.loads(b) if e['raw_complete'] else None
+        except (ValueError,RecursionError,MemoryError): payload=None
+        # ponytail: flat error preview only; inspect the verified raw body for full detail.
+        if not isinstance(payload,dict) or any(isinstance(v,(dict,list)) for v in payload.values()):
+            payload=None
+        errors.append(dict(link,error=o['error_code'],http_status=o['http_status'],payload=payload));continue
+    assert e['raw_complete'] is True
+    payload=json.loads(b)
     assert o['pair']=='BTC/USD' and o['quote_currency']=='USD' and o['parser_revision']=='coinbase-ticker-v1'
     assert D(payload['price'])==D(o['price_text'])>0 and D(o['price_text']).is_finite()
     assert dateus(payload['time'])==o['source_timestamp_us']
@@ -261,7 +292,10 @@ coin.sort(key=lambda x:x['receipt_mono_ns'])
 # The wall sample precedes receipt mono; final request end precedes its wall.
 # Compare linked known-provider complete receipts and proven caught timeouts.
 wall_deltas=[(o['receipt_wall_us']-p['receipt_wall_us'])-(o['receipt_mono_ns']-p['receipt_mono_ns'])//1000 for p,o in zip(coin,coin[1:])]
-for _,wall,end in clock_receipts:
+# Request end wall is also sampled after its monotonic end, even on failure.
+later_walls=[(wall,end) for _,wall,end in clock_receipts]
+later_walls.extend((r['ended_wall_us'],r['end_mono_ns']) for r in reqs.values())
+for wall,end in later_walls:
     if any(mono < end and earlier_wall > wall for mono,earlier_wall,_ in clock_receipts):
         raise ValueError('receipt wall monotonic contradiction')
 books=[];rejected_books=[]
@@ -351,6 +385,8 @@ summary['unique_coinbase_observations_used']=len({r['observation_id'] for r in c
 summary['source_age_bounds_us_range']=[min(r['source_age_bounds_us'][0] for r in checks),max(r['source_age_bounds_us'][1] for r in checks)]
 assert sha(DB.read_bytes())==before
 report=dict(protocol='receipt-time-spot-v1',source_commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=REPO,text=True).strip(),database=str(DB),database_sha256_before=before,database_sha256_after=sha(DB.read_bytes()),query_only=True,cutoff_definition='t = request_attempts.end_mono_ns of received paired BOOK_BATCH; past cutoff=t-30s; target first valid identity/depth paired receipt in inclusive [t+30s,t+32s], then timing checks; no rescue/fallback',summary=summary,anchors=list(anchors.values()),rows=result,timing_checks=checks,example=next((r for r in result if r['feature_qualified'] and r['target_qualified']),None),limitations=['Nominal exchange UTC only; Coinbase offset independently uncalibrated. Negative lower source ages retained.','Research eligibility only; no PAPER/execution certification or physical source-order proof; no fit or score.','Counts are overlapping protocol windows, not independent samples.'],implementation_sha256=sha((REPO/'src/polymarket_bot/recorder/research_timing.py').read_bytes()),protocol_sha256=sha((REPO/'docs/research/receipt-time-spot-protocol-v1.md').read_bytes()))
+report['request_wall_minus_mono_duration_us_range']=[min(wall_duration_residuals),max(wall_duration_residuals)]
+report['excluded_provider_errors']=[dict(observation_id=o['observation_id'],provider=o['provider'],error_code=o['error_code'],http_status=o['http_status'],raw_complete=raws[o['observation_id']]['event']['raw_complete'],raw_size=o['raw_payload_size'],raw_sha256=o['raw_payload_hash']) for o in obs if o['result']=='error']
 # Exclusive creation is the last operation; never replace existing artifacts.
 created=[]
 try:

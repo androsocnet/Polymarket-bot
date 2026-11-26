@@ -1,4 +1,6 @@
 import zlib
+import base64
+import hashlib
 import os
 import json
 import sqlite3
@@ -127,6 +129,32 @@ class VerifierCLI(unittest.TestCase):
             self.assertFalse((p/'report.json').exists())
             self.assertFalse((p/'ledger.json').exists())
 
+    def test_request_wall_sampling_delay_is_diagnostic_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            baseline=self.run_verifier(db,p/'baseline.json',p/'baseline-ledger.json')
+            self.assertEqual(baseline.returncode,0,baseline.stderr)
+            with sqlite3.connect(db) as c:
+                c.execute("update request_attempts set ended_wall_us=ended_wall_us+2000 where request_id=(select min(request_id) from request_attempts)")
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertEqual(r.returncode,0,r.stderr)
+            before=json.loads((p/'baseline.json').read_text()); after=json.loads((p/'report.json').read_text())
+            self.assertGreaterEqual(after['request_wall_minus_mono_duration_us_range'][1],2000)
+            for key in ('database_sha256_before','database_sha256_after','request_wall_minus_mono_duration_us_range'):
+                before.pop(key); after.pop(key)
+            self.assertEqual(before,after)
+            self.assertEqual((p/'baseline-ledger.json').read_text(),(p/'ledger.json').read_text())
+
+    def test_request_wall_reversal_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                c.execute("update request_attempts set ended_wall_us=started_wall_us-1 where request_id=(select min(request_id) from request_attempts)")
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0)
+            self.assertIn('request wall monotonic contradiction',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
     def test_receipt_sampling_delay_is_diagnostic_only(self):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d); db = p/'input.sqlite3'; shutil.copyfile(DB, db)
@@ -179,6 +207,21 @@ class VerifierCLI(unittest.TestCase):
             self.assertNotEqual(r.returncode,0); self.assertIn('receipt wall monotonic contradiction',r.stderr)
             self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
 
+    def test_provider_to_book_wall_reversal_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                wall,mono=c.execute('select receipt_wall_us,receipt_mono_ns from approximate_observations where observation_id=35').fetchone()
+                start_wall,start_mono,end_mono=c.execute('select started_wall_us,start_mono_ns,end_mono_ns from request_attempts where request_id=21').fetchone()
+                self.assertLess(start_mono,mono)
+                self.assertLess(mono,end_mono)
+                self.assertLessEqual(start_wall,wall-1)
+                c.execute('update request_attempts set ended_wall_us=? where request_id=21',(wall-1,))
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0)
+            self.assertIn('receipt wall monotonic contradiction',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
     def test_cross_provider_wall_reversal_fails(self):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
@@ -212,6 +255,36 @@ class VerifierCLI(unittest.TestCase):
             self.assertNotEqual(r.returncode,0); self.assertIn('attempt chronology invalid',r.stderr)
             self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
 
+    def test_successful_attempt_cannot_be_retried_to_rescue_stale_data(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                for event_id,detail in c.execute("select event_id,detail_json from recorder_events where detail_json like '%APPROXIMATE_FETCH%'"):
+                    event=json.loads(detail)
+                    if 31 not in event['observation_ids']: continue
+                    attempts=[a for a in event['request_attempts'] if a['provider']=='coinbase']
+                    self.assertEqual(len(attempts),1)
+                    first=attempts[0]
+                    self.assertEqual((first['attempt'],first['http_status'],first['error_code']),(1,200,None))
+                    second=dict(first,attempt=2)
+                    first.update(started_mono_ns=second['started_mono_ns']-6_000_000_000,
+                                 ended_mono_ns=second['started_mono_ns']-1)
+                    c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+                    break
+                else: self.fail('missing fixture attempt')
+            r=self.run_verifier(db,p/'stale.json',p/'stale-ledger.json')
+            self.assertEqual(r.returncode,0,r.stderr)
+            stale=json.loads((p/'stale.json').read_text())
+            self.assertEqual(stale['summary']['both_qualified'],23)
+            self.assertTrue(any(x.get('observation_id')==31 and 'STALE_RESPONSE' in x['reasons'] for x in stale['timing_checks']))
+            with sqlite3.connect(db) as c:
+                event['request_attempts'].append(second)
+                c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0)
+            self.assertIn('invalid retry trigger',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
     def test_caught_timeout_receipt_wall_reversal_fails(self):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
@@ -232,6 +305,251 @@ class VerifierCLI(unittest.TestCase):
                 c.execute('update approximate_observations set receipt_wall_us=? where observation_id=?',(prior[1]-1,later[0]))
             r=self.run_verifier(db,p/'report.json',p/'ledger.json')
             self.assertNotEqual(r.returncode,0); self.assertIn('receipt wall monotonic contradiction',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
+    def test_coinbase_failed_bodies_are_excluded_and_reported(self):
+        for mode in ('no_body','partial','non_json','nested_json','nested_object'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+                data={'no_body':b'', 'partial':b'{"price":', 'non_json':b'service unavailable',
+                      'nested_json':b'['*1500+b'0'+b']'*1500,
+                      'nested_object':b'{"message":{"details":"unavailable"}}'}[mode]
+                status={'no_body':None, 'partial':200}.get(mode,503)
+                error='HTTP_ERROR' if status==503 else 'TRANSPORT_TIMEOUT'
+                digest=hashlib.sha256(data).hexdigest()
+                with sqlite3.connect(db) as c:
+                    oid=c.execute("select observation_id from approximate_observations where provider='coinbase' and result='success' order by receipt_mono_ns limit 1 offset 20").fetchone()[0]
+                    c.execute("update approximate_observations set result='error',error_code=?,price_text=null,bid_price_text=null,ask_price_text=null,source_timestamp_us=null,http_status=?,raw_payload_hash=?,raw_payload_size=? where observation_id=?",(error,status,digest,len(data),oid))
+                    for event_id,detail in c.execute('select event_id,detail_json from recorder_events').fetchall():
+                        event=json.loads(detail); changed=False
+                        if event.get('type')=='APPROXIMATE_FETCH':
+                            if oid in event['observation_ids']:
+                                final=max((a for a in event['request_attempts'] if a['provider']=='coinbase'),key=lambda a:a['attempt'])
+                                final.update(error_code=error,http_status=status); changed=True
+                            for outcome in event['evidence']['request_outcomes']:
+                                if outcome[2]==oid: outcome[4]='error'; changed=True
+                        if event.get('type')=='APPROXIMATE_RAW_RESPONSE' and event['observation_id']==oid:
+                            event.update(source_timestamp_us=None,http_status=status,raw_payload_hash=digest,raw_payload_size=len(data),raw_complete=status==503,codec_version=None if mode=='no_body' else 1,raw_z_base64=None if mode=='no_body' else base64.b64encode(zlib.compress(data)).decode()); changed=True
+                        if changed: c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+                r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+                self.assertEqual(r.returncode,0,r.stderr)
+                report=json.loads((p/'report.json').read_text())
+                failures=[e for e in report['summary']['coinbase_errors'] if e['observation_id']==oid]
+                self.assertEqual([(e['error'],e['payload'],e['raw_sha256']) for e in failures],[(error,None,digest)])
+                self.assertEqual([e['error_code'] for e in report.get('excluded_provider_errors',[]) if e['observation_id']==oid],[error])
+                self.assertNotIn(oid,[x.get('observation_id') for x in report['timing_checks']])
+
+    def test_kraken_partial_body_is_checked_and_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            data=b'partial'; digest=hashlib.sha256(data).hexdigest()
+            with sqlite3.connect(db) as c:
+                c.execute('update approximate_observations set http_status=200,raw_payload_hash=?,raw_payload_size=? where observation_id=120',(digest,len(data)))
+                for event_id,detail in c.execute('select event_id,detail_json from recorder_events').fetchall():
+                    event=json.loads(detail)
+                    if event.get('type')=='APPROXIMATE_FETCH' and 120 in event['observation_ids']:
+                        max((a for a in event['request_attempts'] if a['provider']=='kraken'),key=lambda a:a['attempt'])['http_status']=200
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+                    if event.get('type')=='APPROXIMATE_RAW_RESPONSE' and event['observation_id']==120:
+                        event.update(http_status=200,raw_payload_hash=digest,raw_payload_size=len(data),codec_version=1,raw_z_base64=base64.b64encode(zlib.compress(data)).decode())
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertEqual(r.returncode,0,r.stderr)
+            excluded=json.loads((p/'report.json').read_text())['excluded_provider_errors']
+            self.assertEqual([(e['provider'],e['raw_complete'],e['raw_size']) for e in excluded if e['observation_id']==120],[('kraken',False,7)])
+
+    def test_rejected_latest_coinbase_has_no_older_rescue(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            baseline=self.run_verifier(db,p/'baseline.json',p/'baseline-ledger.json')
+            self.assertEqual(baseline.returncode,0,baseline.stderr)
+            report=json.loads((p/'baseline.json').read_text())
+            candidate=next(x for x in report['timing_checks'] if 'observation_id' in x and x['eligible'])
+            oid=candidate['observation_id']
+            with sqlite3.connect(db) as c:
+                for event_id,detail in c.execute("select event_id,detail_json from recorder_events where detail_json like '%APPROXIMATE_FETCH%'").fetchall():
+                    event=json.loads(detail)
+                    if oid in event['observation_ids']:
+                        attempts=[a for a in event['request_attempts'] if a['provider']=='coinbase']
+                        self.assertEqual(len(attempts),1)
+                        attempts[0]['started_mono_ns']-=6_000_000_000
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id)); break
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertEqual(r.returncode,0,r.stderr)
+            after=json.loads((p/'report.json').read_text())
+            checks=[x for x in after['timing_checks'] if x.get('observation_id')==oid]
+            self.assertTrue(checks)
+            self.assertTrue(all(not x['eligible'] and 'STALE_RESPONSE' in x['reasons'] for x in checks))
+            selected=0
+            for before_row,after_row in zip(report['rows'],after['rows']):
+                for key in ('current_coinbase','past_coinbase'):
+                    if before_row[key] and before_row[key]['observation_id']==oid:
+                        selected+=1
+                        self.assertEqual(after_row[key]['observation_id'],oid)
+                        self.assertFalse(after_row['feature_qualified'])
+            self.assertGreater(selected,0)
+
+    def test_success_coinbase_with_failed_final_attempt_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                oid=c.execute("select observation_id from approximate_observations where provider='coinbase' and result='success' limit 1").fetchone()[0]
+                for event_id,detail in c.execute('select event_id,detail_json from recorder_events').fetchall():
+                    event=json.loads(detail)
+                    if event.get('type')=='APPROXIMATE_FETCH' and oid in event['observation_ids']:
+                        final=max((a for a in event['request_attempts'] if a['provider']=='coinbase'),key=lambda a:a['attempt'])
+                        final['http_status']=503; final['error_code']='HTTP_ERROR'
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id)); break
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0)
+            self.assertIn('successful coinbase attempt mismatch',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
+    def provider_failure_fixture(self, db, mode, reverse_wall=False):
+        import httpx
+        from polymarket_bot.recorder.free_reference import KrakenRestProvider, AcquisitionContext, ClockAnchor
+        now=[{'clock':119_950_000_000, 'stream_clock':119_900_000_000}.get(mode,10_000_000_000)]
+        deadline={'clock':120.05,'stream_clock':120.01}.get(mode,10.2)
+        context=AcquisitionContext(2,'test',ClockAnchor(1,0,0,0,0,0,1000000,1000000,'VALID'),1,0,None)
+        class Stream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b'partial'
+                now[0]=int(deadline*1_000_000_000)+10_000_000
+                yield b'later'
+        def send(request):
+            if mode.startswith('stream'): return httpx.Response(200,stream=Stream())
+            if mode.startswith('oversize'):
+                return httpx.Response(429 if mode=='oversize_429' else 200,content=b'a'*1_048_577)
+            if mode=='clock': now[0]=120_010_000_000
+            raise httpx.ReadTimeout('synthetic')
+        with httpx.Client(transport=httpx.MockTransport(send)) as client:
+            provider=KrakenRestProvider(client,monotonic_ns=lambda:now[0],wall_us=lambda:123,
+                sleep=lambda _:now.__setitem__(0,10_210_000_000))
+            observation=provider.fetch_ticker(context=context,deadline=deadline)
+        attempt=provider.request_attempts[-1]
+        expected={'clock':('TRANSPORT_TIMEOUT','CLOCK_CONTEXT_UNAVAILABLE'),
+                  'deadline':('TRANSPORT_TIMEOUT','DEADLINE_EXPIRED'),
+                  'stream':('DEADLINE_EXPIRED','DEADLINE_EXPIRED'),
+                  'stream_clock':('DEADLINE_EXPIRED','CLOCK_CONTEXT_UNAVAILABLE'),
+                  'oversize':('PAYLOAD_TOO_LARGE','PAYLOAD_TOO_LARGE'),
+                  'oversize_429':('PAYLOAD_TOO_LARGE','DEADLINE_EXPIRED')}[mode]
+        self.assertEqual((attempt['error_code'],observation.error_code),expected)
+        if mode.startswith('stream'): self.assertEqual(observation.raw_response,b'partial')
+        if mode.startswith('oversize'): self.assertEqual(len(observation.raw_response),1_048_576)
+        with sqlite3.connect(db) as c:
+            receipt,wall=c.execute('select receipt_mono_ns,receipt_wall_us from approximate_observations where observation_id=120').fetchone()
+            prior_wall,prior_mono=c.execute('select receipt_wall_us,receipt_mono_ns from approximate_observations where observation_id=118').fetchone()
+            wall=prior_wall-1 if reverse_wall else wall
+            if reverse_wall: self.assertLess(prior_mono,receipt-(observation.receipt_mono_ns-attempt['ended_mono_ns']))
+            raw=observation.raw_response
+            c.execute('update approximate_observations set error_code=?,http_status=?,receipt_wall_us=?,raw_payload_hash=?,raw_payload_size=? where observation_id=120',
+                      (observation.error_code,observation.http_status,wall,observation.raw_payload_hash,observation.raw_payload_size))
+            for event_id,detail in c.execute('select event_id,detail_json from recorder_events').fetchall():
+                event=json.loads(detail)
+                if event.get('type')=='APPROXIMATE_FETCH' and 120 in event['observation_ids']:
+                    final=max((a for a in event['request_attempts'] if a['provider']=='kraken'),key=lambda a:a['attempt'])
+                    final.update(error_code=attempt['error_code'],http_status=attempt['http_status'],
+                                 started_mono_ns=receipt-(observation.receipt_mono_ns-attempt['started_mono_ns']),
+                                 ended_mono_ns=receipt-(observation.receipt_mono_ns-attempt['ended_mono_ns']))
+                    c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+                if event.get('type')=='APPROXIMATE_RAW_RESPONSE' and event['observation_id']==120:
+                    event.update(http_status=observation.http_status,receipt_wall_us=wall,raw_payload_hash=observation.raw_payload_hash,
+                                 raw_payload_size=observation.raw_payload_size,raw_complete=observation.raw_complete,
+                                 codec_version=None if raw is None else 1,raw_z_base64=None if raw is None else base64.b64encode(zlib.compress(raw)).decode())
+                    c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+
+    def test_provider_timeout_overrides_excluded_without_aborting(self):
+        for mode in ('clock','deadline'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+                baseline=self.run_verifier(db,p/'baseline.json',p/'baseline-ledger.json')
+                self.assertEqual(baseline.returncode,0,baseline.stderr)
+                self.provider_failure_fixture(db,mode)
+                r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+                self.assertEqual(r.returncode,0,r.stderr)
+                report=json.loads((p/'report.json').read_text()); reference=json.loads((p/'baseline.json').read_text())
+                for key in ('summary','anchors','rows','timing_checks','example'):
+                    self.assertEqual(report[key],reference[key],key)
+                self.assertEqual((p/'ledger.json').read_text(),(p/'baseline-ledger.json').read_text())
+                self.assertEqual([x['error_code'] for x in report['excluded_provider_errors'] if x['observation_id']==120],
+                                 [{'clock':'CLOCK_CONTEXT_UNAVAILABLE','deadline':'DEADLINE_EXPIRED'}[mode]])
+                self.assertEqual(report['summary']['both_qualified'],25)
+
+    def test_provider_timeout_override_wall_reversal_rejected(self):
+        for mode in ('clock','deadline'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+                self.provider_failure_fixture(db,mode,reverse_wall=True)
+                r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+                self.assertNotEqual(r.returncode,0)
+                self.assertIn('receipt wall monotonic contradiction',r.stderr)
+                self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
+    def test_provider_deadline_partial_without_reversal_is_excluded(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            self.provider_failure_fixture(db,'stream')
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertEqual(r.returncode,0,r.stderr)
+            report=json.loads((p/'report.json').read_text())
+            self.assertEqual([x['error_code'] for x in report['excluded_provider_errors'] if x['observation_id']==120],['DEADLINE_EXPIRED'])
+
+    def test_provider_partial_wall_reversal_rejected(self):
+        for mode in ('stream','stream_clock','oversize','oversize_429'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+                self.provider_failure_fixture(db,mode,reverse_wall=True)
+                r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+                self.assertNotEqual(r.returncode,0)
+                self.assertIn('receipt wall monotonic contradiction',r.stderr)
+                self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
+    def test_complete_transport_attempt_mismatch_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                c.execute("update approximate_observations set error_code='TRANSPORT_ERROR',http_status=200 where observation_id=120")
+                for event_id,detail in c.execute('select event_id,detail_json from recorder_events').fetchall():
+                    event=json.loads(detail)
+                    if event.get('type')=='APPROXIMATE_FETCH' and 120 in event['observation_ids']:
+                        max((a for a in event['request_attempts'] if a['provider']=='kraken'),key=lambda a:a['attempt'])['http_status']=200
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+                    if event.get('type')=='APPROXIMATE_RAW_RESPONSE' and event['observation_id']==120:
+                        event.update(http_status=200,raw_complete=True,codec_version=1,raw_z_base64=base64.b64encode(zlib.compress(b'')).decode())
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0)
+            self.assertIn('unproven timeout clock path',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
+    def test_timeout_attempt_mismatched_observation_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                c.execute("update approximate_observations set error_code='TRANSPORT_ERROR' where observation_id=120")
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0)
+            self.assertIn('unproven timeout clock path',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
+    def test_caught_transport_error_wall_reversal_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                prior=c.execute('select receipt_wall_us,receipt_mono_ns from approximate_observations where observation_id=119').fetchone()
+                c.execute("update approximate_observations set error_code='TRANSPORT_ERROR',receipt_wall_us=? where observation_id=120",(prior[0]-1,))
+                for event_id,detail in c.execute('select event_id,detail_json from recorder_events').fetchall():
+                    event=json.loads(detail)
+                    if event.get('type')=='APPROXIMATE_FETCH' and 120 in event['observation_ids']:
+                        final=max((a for a in event['request_attempts'] if a['provider']=='kraken'),key=lambda a:a['attempt'])
+                        self.assertLess(prior[1],final['ended_mono_ns']); final['error_code']='TRANSPORT_ERROR'
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+                    if event.get('type')=='APPROXIMATE_RAW_RESPONSE' and event['observation_id']==120:
+                        event['receipt_wall_us']=prior[0]-1
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0)
+            self.assertIn('receipt wall monotonic contradiction',r.stderr)
             self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
 
     def test_unproven_timeout_path_fails_closed(self):
