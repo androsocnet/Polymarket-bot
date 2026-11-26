@@ -169,8 +169,8 @@ class TerminalStopTests(unittest.TestCase):
         engine = PaperEngine(self.store, Collector([rising(0)]), self.settings,
                              run_id='old', now_us=lambda: us(START))
         original = engine._execute_pending
-        def latch_after_execution(*args):
-            original(*args)
+        def latch_after_execution(*args, **kwargs):
+            original(*args, **kwargs)
             self.latch('FAILED_STOP')
         with mock.patch.object(engine, '_execute_pending', side_effect=latch_after_execution):
             with self.assertRaises(sqlite3.Error):

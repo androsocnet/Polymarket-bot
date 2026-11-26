@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 import json
 from pathlib import Path
 import sqlite3
@@ -275,6 +275,10 @@ class MvpStore:
                   started_us: int, mode: str = 'PAPER_ONLY') -> None:
         with self.transaction() as conn:
             self.require_safe(bot_id)
+            previous = conn.execute('SELECT config_json FROM runs WHERE bot_id=? LIMIT 1', (bot_id,)).fetchone()
+            if previous is not None and ((config.get('strategy') == 'PROXY_SNIPER') !=
+                                         (json.loads(previous[0]).get('strategy') == 'PROXY_SNIPER')):
+                raise sqlite3.IntegrityError('PROXY_SNIPER requires an isolated account')
             conn.execute('INSERT INTO runs(run_id, bot_id, started_us, mode, initial_cash, config_json, schema) '
                          'VALUES(?,?,?,?,?,?,?)',
                          (run_id, bot_id, started_us, mode, str(initial_cash),
@@ -668,6 +672,18 @@ class MvpStore:
                                 fee=ZERO, realized=ZERO)
             elif conn.execute('SELECT 1 FROM order_fees WHERE order_id=?', (order['order_id'],)).fetchone():
                 raise ValueError('market fee order cannot use legacy flat fee')
+            cap = None
+            if order['reason'] == 'PROXY_EDGE':
+                decision = self.decision(bot_id, order['market_id'], order['decision_slot_id'])
+                if decision is None or order['side'] != 'BUY' or not market_fees:
+                    raise sqlite3.IntegrityError('missing proxy decision or fee evidence')
+                try:
+                    cap = Decimal(json.loads(decision['inputs_json'])['proxy']['entry_cap'])
+                except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+                    raise sqlite3.IntegrityError('invalid proxy entry cap') from exc
+                if not cap.is_finite() or not Decimal('.50') <= cap <= Decimal('.75'):
+                    raise sqlite3.IntegrityError('invalid proxy entry cap')
+                evidence['entry_cap'] = str(cap)
             quantity = order['quantity']
             cash = self._cash_in(conn, bot_id)
             position = conn.execute('SELECT quantity, cost_basis FROM positions WHERE bot_id=? AND '
@@ -687,6 +703,9 @@ class MvpStore:
                                     key=lambda level: level.price, reverse=order['side'] == 'SELL')
                     for level in levels:
                         if filled >= available:
+                            break
+                        if cap is not None and level.price > cap:
+                            reason = 'PROXY_ENTRY_CAP'
                             break
                         if level.size <= 0:
                             continue

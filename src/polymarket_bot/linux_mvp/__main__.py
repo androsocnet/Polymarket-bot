@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 import json
 from pathlib import Path
 import signal
@@ -49,7 +51,19 @@ def _run_service(args, *, engine_factory=None) -> int:
         with single_instance(settings.state_dir):
             store = MvpStore.open(settings.db_path)
             try:
-                with LiveCollector() as collector:
+                feed_context = nullcontext()
+                if engine_factory is None and settings.strategy == 'PROXY_SNIPER':
+                    try:
+                        from websockets.sync.client import connect  # noqa: F401
+                    except ImportError:
+                        print('configuration refused: PROXY_SNIPER requires websockets>=17.2', file=sys.stderr)
+                        return 2
+                    from .engine import PaperEngine
+                    from .proxy import ProxyFeed
+                    store.require_safe(settings.bot_id)
+                    feed_context = ProxyFeed(stop_check=settings.stop_path.exists)
+                    engine_factory = partial(PaperEngine, proxy_feed=feed_context)
+                with LiveCollector() as collector, feed_context:
                     service = Service(store, collector, settings, engine_factory=engine_factory)
                     for sig in (signal.SIGINT, signal.SIGTERM):
                         try:

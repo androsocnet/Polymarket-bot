@@ -72,6 +72,7 @@ class Settings:
     backoff_max_seconds: float
     max_source_age_seconds: float
     max_consecutive_errors: int
+    strategy: str = 'MOMENTUM'
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, *, base: Path | None = None) -> 'Settings':
@@ -87,22 +88,29 @@ class Settings:
             raise ConfigError('MVP_BOT_ID must be 1-64 characters of [A-Za-z0-9._:-]')
         db_path = Path(_text(env, 'MVP_DB_PATH', str(base / 'paper.sqlite')))
         state_dir = Path(_text(env, 'MVP_STATE_DIR', str(base / 'state')))
+        strategy = _text(env, 'MVP_STRATEGY', 'MOMENTUM')
+        if strategy not in ('MOMENTUM', 'PROXY_SNIPER'):
+            raise ConfigError('MVP_STRATEGY must be MOMENTUM or PROXY_SNIPER')
+        proxy = strategy == 'PROXY_SNIPER'
         settings = cls(
+            strategy=strategy,
             mode=mode,
             bot_id=bot_id,
             db_path=db_path,
             state_dir=state_dir,
             initial_cash=_decimal(env, 'MVP_INITIAL_CASH', '100', low=0, low_open=True),
-            max_order=_decimal(env, 'MVP_MAX_ORDER', '10', low=0, low_open=True),
+            max_order=_decimal(env, 'MVP_MAX_ORDER', '2' if proxy else '10', low=0, low_open=True),
             max_exposure=_decimal(env, 'MVP_MAX_EXPOSURE', '10', low=0, low_open=True),
             fee_bps=_decimal(env, 'MVP_FEE_BPS', '10', low=0, high=10000),
             threshold=_decimal(env, 'MVP_THRESHOLD', '0.02', low=0, high=1, low_open=True, high_open=True),
             lookback=_integer(env, 'MVP_LOOKBACK', 3, low=3, high=60),
             holding_period=_integer(env, 'MVP_HOLDING_PERIOD', 3, low=1, high=449),
-            max_trades_per_window=_integer(env, 'MVP_MAX_TRADES_PER_WINDOW', 6, low=0, high=450),
-            max_daily_loss=_decimal(env, 'MVP_MAX_DAILY_LOSS', '10', low=0, low_open=True),
+            max_trades_per_window=_integer(env, 'MVP_MAX_TRADES_PER_WINDOW', 1 if proxy else 6,
+                                           low=0, high=1 if proxy else 450),
+            max_daily_loss=_decimal(env, 'MVP_MAX_DAILY_LOSS', '5' if proxy else '10',
+                                    low=0, low_open=True),
             sample_seconds=_integer(env, 'MVP_SAMPLE_SECONDS', 2, low=2, high=2),
-            poll_seconds=_integer(env, 'MVP_POLL_SECONDS', 2, low=1, high=60),
+            poll_seconds=_integer(env, 'MVP_POLL_SECONDS', 1 if proxy else 2, low=1, high=60),
             backoff_base_seconds=float(_decimal(env, 'MVP_BACKOFF_BASE_SECONDS', '2',
                                                 low=0, high=60, low_open=True)),
             backoff_max_seconds=float(_decimal(env, 'MVP_BACKOFF_MAX_SECONDS', '30',
@@ -111,6 +119,10 @@ class Settings:
                                                   low=0, high=30, low_open=True)),
             max_consecutive_errors=_integer(env, 'MVP_MAX_CONSECUTIVE_ERRORS', 5, low=1, high=100),
         )
+        if proxy and (settings.initial_cash > 100 or settings.max_order > 2
+                      or settings.max_exposure > 10 or settings.max_daily_loss > 5
+                      or settings.max_source_age_seconds > 5 or settings.max_consecutive_errors > 5):
+            raise ConfigError('PROXY_SNIPER settings exceed validated PAPER limits')
         if settings.max_exposure < settings.max_order:
             raise ConfigError('MVP_MAX_EXPOSURE must be at least MVP_MAX_ORDER')
         if settings.backoff_base_seconds > settings.backoff_max_seconds:

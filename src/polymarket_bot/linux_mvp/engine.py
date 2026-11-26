@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_FLOOR, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, localcontext
 import json
+import sqlite3
 import time
 
 from ..market_data.models import MarketDataError
 from ..market_data.freshness import evaluate, wall_us
 from .config import Settings
 from .fees import STATUS as FEE_STATUS, fee_evidence, reserve_per_share
+from .proxy import assess
 from .store import ARITHMETIC, SAFETY_STOPS, ZERO, MvpStore
 
 UP, DOWN = 'UP', 'DOWN'
@@ -37,7 +39,8 @@ class PaperEngine:
     """
 
     def __init__(self, store: MvpStore, collector, settings: Settings, *, run_id: str,
-                 now_us=None, monotonic_ns=None):
+                 now_us=None, monotonic_ns=None, proxy_feed=None):
+        self.proxy_feed = proxy_feed
         self.store = store
         self.collector = collector
         self.settings = settings
@@ -93,14 +96,17 @@ class PaperEngine:
             return StepResult(status, reason=exc.reason)
         self.consecutive_errors = 0
         at = self.now_us()
-        freshness = evaluate(snapshot, decision_mono_ns=self.monotonic_ns(),
+        decision_mono = self.monotonic_ns()
+        freshness = evaluate(snapshot, decision_mono_ns=decision_mono,
                              max_age_seconds=self.settings.max_source_age_seconds,
                              sample_seconds=self.settings.sample_seconds)
+        details = dict(market_id=snapshot.market.market_id, cycle=self.cycles,
+                       slot_index=freshness.get('slot_index'), freshness=freshness)
+        if self.proxy_feed is not None and freshness.get('window_valid') and hasattr(self.proxy_feed, 'summary'):
+            details['proxy_feed'] = self.proxy_feed.summary(snapshot.market, at)
         self.freshness_event_id = self.store.event(
             self.bot_id, self.run_id, at_us=at, kind='freshness_evaluated',
-            detail=json.dumps(dict(market_id=snapshot.market.market_id, cycle=self.cycles,
-                                   slot_index=freshness.get('slot_index'), freshness=freshness),
-                              sort_keys=True, allow_nan=False))
+            detail=json.dumps(details, sort_keys=True, allow_nan=False))
         if self.settings.stop_path.exists():
             self._beat(at, heartbeat.get('market_id'), 'STOPPED', None)
             return StepResult('STOPPED', reason='EMERGENCY_STOP')
@@ -184,7 +190,8 @@ class PaperEngine:
 
         if any(item['reason'] == 'TIMING_INVALID' for item in freshness['outcomes'].values()):
             fresh.clear()
-        self._execute_pending(market.market_id, slot_index, fresh, at, fees)
+        self._execute_pending(market.market_id, slot_index, fresh, at, fees, market=market,
+                              freshness=freshness, decision_mono=decision_mono)
         day_start = (at // 86_400_000_000) * 86_400_000_000
         if self.store.realized(self.bot_id, since_us=day_start) <= -self.settings.max_daily_loss:
             self._mark(market.market_id, fresh, at)
@@ -197,13 +204,15 @@ class PaperEngine:
             return StepResult('DUPLICATE_SLOT', market.market_id, slot_index, reason='SLOT_ALREADY_DECIDED')
 
         reason = 'ONE_SIDED_BOOK' if one_sided else 'STALE_PAIR' if stale else ''
-        result = self._decide(market, snapshot, slot_index, slot_id, fresh, reason, at, fees, freshness)
+        result = self._decide(market, snapshot, slot_index, slot_id, fresh, reason, at, fees, freshness,
+                              decision_mono)
         self._mark(market.market_id, fresh, at)
         self._beat(at, market.market_id, 'RUNNING', None)
         return StepResult('OK', market.market_id, slot_index, result[0], result[1])
 
     # -- decisions -----------------------------------------------------------
-    def _decide(self, market, snapshot, slot_index, slot_id, fresh, stale_reason, at, fees, freshness):
+    def _decide(self, market, snapshot, slot_index, slot_id, fresh, stale_reason, at, fees, freshness,
+                decision_mono):
         positions = self.store.positions(self.bot_id, market.market_id)
         open_positions = self.store.open_positions(self.bot_id)
         total_exposure = sum((p['cost_basis'] for p in open_positions), ZERO)
@@ -219,6 +228,34 @@ class PaperEngine:
         if stale_reason:
             decision['reason'] = stale_reason
             decision['inputs'] = {'fresh': sorted(fresh), 'slot': slot_id}
+        elif self.settings.strategy == 'PROXY_SNIPER':
+            signal, reason, evidence = self._proxy_assess(market, at, fresh, fees, freshness, decision_mono)
+            decision['inputs']['proxy'] = evidence
+            decision.update(signal=signal, reason=reason)
+            if owned is not None:
+                decision['reason'] = 'PROXY_HOLD_TO_RESOLUTION'
+            elif other_open:
+                decision['reason'] = 'POSITION_LIMIT'
+            elif self.store.pending_order(self.bot_id) is not None:
+                decision['reason'] = 'PENDING_EXECUTION'
+            elif fees['status'] != FEE_STATUS:
+                decision['reason'] = 'FEE_UNVERIFIED'
+            elif signal != 'HOLD':
+                cap = Decimal(evidence['entry_cap'])
+                ceiling = cap + Decimal(fees['rate']) / 4
+                quantity = (self.settings.max_order / ceiling).quantize(Decimal('.01'), rounding=ROUND_FLOOR)
+                reserve = ceiling * quantity
+                if self.store.trade_count(self.bot_id, market.market_id) >= self.settings.max_trades_per_window:
+                    decision['reason'] = 'WINDOW_TRADE_LIMIT'
+                elif quantity <= 0:
+                    decision['reason'] = 'ZERO_QUANTITY'
+                elif reserve > cash:
+                    decision['reason'] = 'INSUFFICIENT_CASH_RESERVE'
+                elif total_exposure + reserve > self.settings.max_exposure:
+                    decision['reason'] = 'EXPOSURE_LIMIT'
+                else:
+                    decision['action'] = 'BUY ' + signal
+                    order = dict(outcome=signal, side='BUY', quantity=quantity, reason='PROXY_EDGE')
         else:
             mid_up = (fresh[UP].best_bid + fresh[UP].best_ask) / 2
             recent = self.store.recent_decisions(self.bot_id, market.market_id,
@@ -284,6 +321,15 @@ class PaperEngine:
                                        order['reason'], at, fee_evidence=fees)
         return decision['action'], decision['reason']
 
+    def _proxy_assess(self, market, at, fresh, fees, freshness, decision_mono, *, asks=None):
+        inputs = (None, None, ()) if self.proxy_feed is None else self.proxy_feed.inputs(market, at)
+        return assess(*inputs, start_us=_us(market.window_start), end_us=_us(market.window_end), at_us=at,
+                      max_age_us=self.settings.max_source_age_seconds * 1_000_000,
+                      asks={outcome: book.best_ask for outcome, book in fresh.items()} if asks is None else asks,
+                      rate=Decimal(fees['rate']) if fees['status'] == FEE_STATUS else None,
+                      server_bounds=(freshness['server_lower_us'], freshness['server_upper_us']),
+                      decision_mono_ns=decision_mono)
+
     def _held_age(self, market_id: str, entry: dict | None) -> int:
         if entry is None:
             return 0
@@ -294,7 +340,8 @@ class PaperEngine:
                    if row['slot_index'] > entry_slot)
 
     # -- execution / marks ---------------------------------------------------
-    def _execute_pending(self, market_id: str, slot_index: int, fresh: dict, at: int, fees: dict) -> None:
+    def _execute_pending(self, market_id: str, slot_index: int, fresh: dict, at: int, fees: dict,
+                         *, market=None, freshness=None, decision_mono=None) -> None:
         pending = self.store.pending_order(self.bot_id)
         if pending is None:
             return
@@ -309,6 +356,31 @@ class PaperEngine:
             return
         if pending['outcome'] not in fresh:
             return
+        if pending['reason'] == 'PROXY_EDGE':
+            if market is None or freshness is None or self.settings.strategy != 'PROXY_SNIPER':
+                self._reject(pending, 'PROXY_MODE_MISMATCH', at, slot_index=slot_index)
+                return
+            if len(fresh) != 2 or any(t['source_us'] <= pending['created_us']
+                                      for t in freshness['outcomes'].values()):
+                self._reject(pending, 'PROXY_EXECUTION_BOOK_NOT_FRESH', at, slot_index=slot_index)
+                return
+            if fees['status'] == FEE_STATUS:
+                decision = self.store.decision(self.bot_id, market_id, pending['decision_slot_id'])
+                # Recheck causal eligibility against frozen ask, never reprice the order.
+                try:
+                    cap = Decimal(json.loads(decision['inputs_json'])['proxy']['entry_cap'])
+                except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+                    raise sqlite3.IntegrityError('invalid proxy entry cap') from exc
+                if not cap.is_finite():
+                    raise sqlite3.IntegrityError('invalid proxy entry cap')
+                signal, reason, evidence = self._proxy_assess(
+                    market, at, fresh, fees, freshness, decision_mono, asks={pending['outcome']: cap})
+                self.store.event(self.bot_id, self.run_id, at_us=at, kind='proxy_execution_check',
+                                 detail=json.dumps(dict(order_id=pending['order_id'], signal=signal,
+                                                        reason=reason, proxy=evidence), default=str, sort_keys=True))
+                if signal != pending['outcome']:
+                    self._reject(pending, reason, at, slot_index=slot_index)
+                    return
         result = self.store.execute_pending(self.bot_id, fresh, fees, at_us=at,
                                             freshness_event_id=self.freshness_event_id, slot_index=slot_index,
                                             depth_captured=True)
