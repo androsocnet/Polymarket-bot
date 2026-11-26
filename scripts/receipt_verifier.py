@@ -4,9 +4,9 @@ must establish snapshot provenance and exclude concurrent writers; hashes and
 sidecar checks cannot prove this. Output directories must be private and stable:
 the two exclusive files are not atomically published as a single transaction.
 No network, fitting, recorder/service calls.
-Conservative whole-audit abort uses a 1 ms wall/monotonic residual diagnostic;
-the frozen protocol does not specify that tolerance. Sparse inputs may abort
-when summary ranges are unavailable. Receipt/target ties follow existing SQL
+Consecutive receipt wall/monotonic residuals are diagnostic only; a wall
+reversal with a provable receipt-before-final-attempt-end witness aborts. Sparse inputs
+may abort when summary ranges are unavailable. Receipt/target ties follow existing SQL
 cross-checks; disagreement aborts rather than selecting a fallback.
 Fetch outcome multiset checks use retained scheduled-opportunity membership;
 coordinated omissions from that membership cannot be independently disproved.
@@ -81,12 +81,19 @@ for event in events:
         attempts=[a for a in fe['request_attempts'] if a['provider']==provider]
         if len({a['attempt'] for a in attempts})!=len(attempts): raise ValueError('duplicate final attempt key')
         final=max(attempts,key=lambda a:a['attempt'])
+        ordered=sorted(attempts,key=lambda a:a['attempt'])
+        if (any(type(a['attempt']) is not int or type(a['started_mono_ns']) is not int or type(a['ended_mono_ns']) is not int or not 0 <= a['started_mono_ns'] <= a['ended_mono_ns'] for a in ordered)
+            or [a['attempt'] for a in ordered] not in ([1],[1,2])
+            or any(p['ended_mono_ns'] > a['started_mono_ns'] for p,a in zip(ordered,ordered[1:]))):
+            raise ValueError('attempt chronology invalid')
         key=(final['run_id'],final['opportunity_id'],provider,final['attempt'])
         if key in seen_attempts: raise ValueError('final attempt reused')
         seen_attempts.add(key)
         owned=[o for o in obs if o['observation_id'] in fe['observation_ids'] and o['provider']==provider]
         if len(owned)!=1: raise ValueError('final attempt observation mismatch')
         o=owned[0]
+        if type(o['receipt_mono_ns']) is not int or final['ended_mono_ns'] > o['receipt_mono_ns']:
+            raise ValueError('attempt chronology invalid')
         outcome=(fe['opportunity_id'],provider,o['observation_id'],o['receipt_mono_ns'],o['result'])
         if [tuple(x) for x in fe['evidence']['request_outcomes']].count(outcome)!=1:
             raise ValueError('attempt outcome mismatch')
@@ -128,6 +135,8 @@ def decode(blob,size,codec):
     assert z.eof and not z.unused_data and not z.unconsumed_tail and len(b)==size
     return b
 # Inventory every retained provider's raw bytes, including non-feature providers.
+clock_receipts=[]
+clock_providers={'coinbase':('coinbase-ticker-v1','https://api.exchange.coinbase.com/products/BTC-USD/ticker'), 'kraken':('kraken-ticker-v1','https://api.kraken.com/0/public/Ticker?pair=XBTUSD&assetVersion=1')}
 for o in obs:
     e=raws[o['observation_id']]['event']
     try:
@@ -136,10 +145,25 @@ for o in obs:
         if e['raw_complete'] is False:
             if not (o['result']=='error' and e['raw_payload_size']==0 and e['raw_payload_hash']==sha(b'') and e['raw_z_base64'] is None and e['codec_version'] is None):
                 raise ValueError('raw inventory invalid')
+            if o['error_code']=='TRANSPORT_TIMEOUT':
+                attempts=[a for a in fetches[o['observation_id']]['event']['request_attempts'] if a['provider']==o['provider']]
+                final=max(attempts,key=lambda a:a['attempt'])
+                if (o['provider'] not in clock_providers or (o['parser_revision'],e['endpoint']) != clock_providers[o['provider']]
+                    or final['error_code']!='TRANSPORT_TIMEOUT' or final['http_status'] is not None or o['http_status'] is not None
+                    or type(o['receipt_wall_us']) is not int):
+                    raise ValueError('unproven timeout clock path')
+                # Caught timeout returns from fetch_ticker: wall sampled after attempt end, before receipt mono.
+                clock_receipts.append((o['receipt_mono_ns'],o['receipt_wall_us'],final['ended_mono_ns']))
             continue
         if e['raw_complete'] is not True: raise ValueError('raw inventory invalid')
         raw=decode(base64.b64decode(e['raw_z_base64'],validate=True),e['raw_payload_size'],e['codec_version'])
         if sha(raw)!=o['raw_payload_hash']: raise ValueError('raw inventory invalid')
+        if o['provider'] in clock_providers and (o['parser_revision'],e['endpoint']) == clock_providers[o['provider']]:
+            attempts=[a for a in fetches[o['observation_id']]['event']['request_attempts'] if a['provider']==o['provider']]
+            final=max(attempts,key=lambda a:a['attempt'])
+            if type(o['receipt_mono_ns']) is not int or type(o['receipt_wall_us']) is not int or final['ended_mono_ns'] > o['receipt_mono_ns']:
+                raise ValueError('attempt chronology invalid')
+            clock_receipts.append((o['receipt_mono_ns'],o['receipt_wall_us'],final['ended_mono_ns']))
     except (KeyError,TypeError,ValueError,AssertionError,zlib.error) as exc:
         raise ValueError('raw inventory invalid') from exc
 
@@ -234,10 +258,12 @@ for o in obs:
     assert dateus(payload['time'])==o['source_timestamp_us']
     coin.append(dict(o,fetch=fe,attempt=ar,link=link))
 coin.sort(key=lambda x:x['receipt_mono_ns'])
-# Apply the existing 1 ms wall/mono diagnostic tolerance to consecutive receipts.
-# This aborts the audit; it is not a new eligibility threshold or clock repair.
+# The wall sample precedes receipt mono; final request end precedes its wall.
+# Compare linked known-provider complete receipts and proven caught timeouts.
 wall_deltas=[(o['receipt_wall_us']-p['receipt_wall_us'])-(o['receipt_mono_ns']-p['receipt_mono_ns'])//1000 for p,o in zip(coin,coin[1:])]
-if any(abs(v)>=1000 for v in wall_deltas): raise ValueError('receipt wall monotonic contradiction')
+for _,wall,end in clock_receipts:
+    if any(mono < end and earlier_wall > wall for mono,earlier_wall,_ in clock_receipts):
+        raise ValueError('receipt wall monotonic contradiction')
 books=[];rejected_books=[]
 book_rows=rows('book_observations')
 batches={r['request_id']:r for r in reqs.values() if r['operation']=='BOOK_BATCH'}

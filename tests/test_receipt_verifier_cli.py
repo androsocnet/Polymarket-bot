@@ -127,11 +127,136 @@ class VerifierCLI(unittest.TestCase):
             self.assertFalse((p/'report.json').exists())
             self.assertFalse((p/'ledger.json').exists())
 
+    def test_receipt_sampling_delay_is_diagnostic_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d); db = p/'input.sqlite3'; shutil.copyfile(DB, db)
+            baseline = self.run_verifier(db, p/'baseline.json', p/'baseline-ledger.json')
+            self.assertEqual(baseline.returncode, 0, baseline.stderr)
+            with sqlite3.connect(db) as c:
+                oid = c.execute("select observation_id from approximate_observations where provider='coinbase' and result='success' order by receipt_mono_ns limit 1 offset 1").fetchone()[0]
+                c.execute('update approximate_observations set receipt_wall_us=receipt_wall_us-2000 where observation_id=?', (oid,))
+                for event_id, detail in c.execute("select event_id,detail_json from recorder_events where detail_json like '%APPROXIMATE_FETCH%'").fetchall():
+                    event = json.loads(detail)
+                    if oid in event['observation_ids']:
+                        attempt = max((a for a in event['request_attempts'] if a['provider'] == 'coinbase'), key=lambda a: a['attempt'])
+                        self.assertGreater(attempt['ended_mono_ns'] - attempt['started_mono_ns'], 2_000_000)
+                        attempt['ended_mono_ns'] -= 2_000_000
+                        c.execute('update recorder_events set detail_json=? where event_id=?', (json.dumps(event), event_id))
+                for event_id, detail in c.execute("select event_id,detail_json from recorder_events where detail_json like '%APPROXIMATE_RAW_RESPONSE%'").fetchall():
+                    event = json.loads(detail)
+                    if event['observation_id'] == oid:
+                        event['receipt_wall_us'] -= 2000
+                        c.execute('update recorder_events set detail_json=? where event_id=?', (json.dumps(event), event_id))
+            r = self.run_verifier(db, p/'report.json', p/'ledger.json')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            before = json.loads((p/'baseline.json').read_text()); after = json.loads((p/'report.json').read_text())
+            before_range = before['summary'].pop('successive_coinbase_wall_minus_mono_delta_us_range')
+            after_range = after['summary'].pop('successive_coinbase_wall_minus_mono_delta_us_range')
+            self.assertLess(max(map(abs, before_range)), 1000)
+            self.assertGreaterEqual(max(map(abs, after_range)), 2000)
+            for key in ('database_sha256_before', 'database_sha256_after'):
+                before.pop(key); after.pop(key)
+            self.assertEqual(before, after)
+            self.assertEqual(json.loads((p/'baseline-ledger.json').read_text()), json.loads((p/'ledger.json').read_text()))
+
+    def test_overlapping_final_attempt_wall_reversal_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                previous,later=c.execute("select observation_id,receipt_wall_us,receipt_mono_ns from approximate_observations where provider='coinbase' and result='success' order by receipt_mono_ns limit 2").fetchall()
+                for event_id,detail in c.execute("select event_id,detail_json from recorder_events").fetchall():
+                    event=json.loads(detail)
+                    if event.get('type')=='APPROXIMATE_FETCH' and later[0] in event['observation_ids']:
+                        a=max((x for x in event['request_attempts'] if x['provider']=='coinbase'),key=lambda x:x['attempt'])
+                        self.assertLess(previous[2],a['ended_mono_ns'])
+                        a['started_mono_ns']=previous[2]-1
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+                    if event.get('type')=='APPROXIMATE_RAW_RESPONSE' and event['observation_id']==later[0]:
+                        event['receipt_wall_us']=previous[1]-1
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+                c.execute('update approximate_observations set receipt_wall_us=? where observation_id=?',(previous[1]-1,later[0]))
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0); self.assertIn('receipt wall monotonic contradiction',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
+    def test_cross_provider_wall_reversal_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                observations=c.execute("select observation_id,provider,receipt_wall_us,receipt_mono_ns from approximate_observations where provider in ('coinbase','kraken') and result='success' order by receipt_mono_ns").fetchall()
+                prior,later=next((a,b) for a,b in zip(observations,observations[1:]) if a[1]=='coinbase' and b[1]=='kraken')
+                for event_id,detail in c.execute('select event_id,detail_json from recorder_events').fetchall():
+                    event=json.loads(detail)
+                    if event.get('type')=='APPROXIMATE_FETCH' and later[0] in event['observation_ids']:
+                        attempt=max((a for a in event['request_attempts'] if a['provider']=='kraken'),key=lambda x:x['attempt'])
+                        self.assertLess(prior[3],attempt['ended_mono_ns'])
+                    if event.get('type')=='APPROXIMATE_RAW_RESPONSE' and event['observation_id']==later[0]:
+                        event['receipt_wall_us']=prior[2]-1
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+                c.execute('update approximate_observations set receipt_wall_us=? where observation_id=?',(prior[2]-1,later[0]))
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0); self.assertIn('receipt wall monotonic contradiction',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
+    def test_invalid_retry_chronology_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                event_id,detail=c.execute("select event_id,detail_json from recorder_events where detail_json like '%APPROXIMATE_FETCH%' limit 1").fetchone()
+                event=json.loads(detail); final=next(a for a in event['request_attempts'] if a['provider']=='coinbase')
+                final['attempt']=2
+                previous=dict(final,attempt=1,started_mono_ns=final['started_mono_ns'],ended_mono_ns=final['started_mono_ns']+1)
+                event['request_attempts'].append(previous)
+                c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0); self.assertIn('attempt chronology invalid',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
+    def test_caught_timeout_receipt_wall_reversal_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                later=c.execute('select observation_id,receipt_mono_ns,error_code from approximate_observations where observation_id=120').fetchone()
+                self.assertEqual(later[2], 'TRANSPORT_TIMEOUT')
+                prior=c.execute('select observation_id,receipt_wall_us,receipt_mono_ns from approximate_observations where observation_id=119').fetchone()
+                for event_id,detail in c.execute('select event_id,detail_json from recorder_events').fetchall():
+                    event=json.loads(detail)
+                    if event.get('type')=='APPROXIMATE_FETCH' and later[0] in event['observation_ids']:
+                        a=max((a for a in event['request_attempts'] if a['provider']=='kraken'),key=lambda a:a['attempt'])
+                        self.assertEqual(a['error_code'],'TRANSPORT_TIMEOUT')
+                        self.assertLess(prior[2],a['ended_mono_ns'])
+                    if event.get('type')=='APPROXIMATE_RAW_RESPONSE' and event['observation_id']==later[0]:
+                        self.assertIs(event['raw_complete'],False)
+                        event['receipt_wall_us']=prior[1]-1
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id))
+                c.execute('update approximate_observations set receipt_wall_us=? where observation_id=?',(prior[1]-1,later[0]))
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0); self.assertIn('receipt wall monotonic contradiction',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
+    def test_unproven_timeout_path_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); db=p/'input.sqlite3'; shutil.copyfile(DB,db)
+            with sqlite3.connect(db) as c:
+                for event_id,detail in c.execute("select event_id,detail_json from recorder_events where detail_json like '%APPROXIMATE_FETCH%'").fetchall():
+                    event=json.loads(detail)
+                    if 120 in event['observation_ids']:
+                        next(a for a in event['request_attempts'] if a['provider']=='kraken')['error_code']='TRANSPORT_ERROR'
+                        c.execute('update recorder_events set detail_json=? where event_id=?',(json.dumps(event),event_id)); break
+            r=self.run_verifier(db,p/'report.json',p/'ledger.json')
+            self.assertNotEqual(r.returncode,0); self.assertIn('unproven timeout clock path',r.stderr)
+            self.assertFalse((p/'report.json').exists()); self.assertFalse((p/'ledger.json').exists())
+
     def test_receipt_wall_monotonic_contradiction_fails_closed(self):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d); db = p/'input.sqlite3'; shutil.copyfile(DB, db)
             with sqlite3.connect(db) as c:
-                oid = c.execute("select observation_id from approximate_observations where provider='coinbase' and result='success' order by receipt_mono_ns limit 1 offset 1").fetchone()[0]
+                previous, later = c.execute("select observation_id, receipt_wall_us, receipt_mono_ns from approximate_observations where provider='coinbase' and result='success' order by receipt_mono_ns limit 2").fetchall()
+                oid = later[0]
+                fetch = next(json.loads(detail) for (detail,) in c.execute("select detail_json from recorder_events where detail_json like '%APPROXIMATE_FETCH%'") if oid in json.loads(detail)['observation_ids'])
+                attempt = max((a for a in fetch['request_attempts'] if a['provider'] == 'coinbase'), key=lambda a: a['attempt'])
+                self.assertLess(previous[2], attempt['started_mono_ns'])
+                self.assertLess(later[1]-60000000, previous[1])
                 c.execute('update approximate_observations set receipt_wall_us=receipt_wall_us-60000000 where observation_id=?', (oid,))
                 for event_id, detail in c.execute("select event_id,detail_json from recorder_events where detail_json like '%APPROXIMATE_RAW_RESPONSE%'").fetchall():
                     event=json.loads(detail)
